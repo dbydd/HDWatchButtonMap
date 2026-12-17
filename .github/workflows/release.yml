@@ -1,0 +1,139 @@
+name: Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional; defaults to v<versionName> from app/build.gradle.kts)"
+        required: false
+        type: string
+        default: ""
+      title:
+        description: "Release title (optional; defaults to the tag name)"
+        required: false
+        type: string
+        default: ""
+      notes:
+        description: "Custom release notes (optional; leave empty to auto-generate notes)"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Mark release as a prerelease"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "Save release as a draft"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TITLE: ${{ inputs.title }}
+        run: |
+          VERSION_NAME=$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n1)
+          if [ -z "$VERSION_NAME" ]; then
+            echo "Failed to read versionName from app/build.gradle.kts" >&2
+            exit 1
+          fi
+
+          TAG="${INPUT_TAG:-v${VERSION_NAME}}"
+          TITLE="${INPUT_TITLE:-${TAG}}"
+
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+
+      - name: Check that release does not already exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release '$TAG' already exists. Delete it first or specify a new tag." >&2
+            exit 1
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest
+
+      - name: Build release APK
+        run: ./gradlew :app:assembleRelease
+
+      - name: Verify release assets
+        run: |
+          test -f app/build/outputs/apk/release/app-release.apk
+          test -f app/src/main/assets/default_config.json
+          ls -lh app/build/outputs/apk/release/app-release.apk app/src/main/assets/default_config.json
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hdwatch-release-${{ steps.meta.outputs.tag }}
+          path: |
+            app/build/outputs/apk/release/app-release.apk
+            app/src/main/assets/default_config.json
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          NOTES: ${{ inputs.notes }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+          IS_DRAFT: ${{ inputs.draft }}
+        run: |
+          ARGS=(
+            "$TAG"
+            --target "$GITHUB_SHA"
+            --title "$TITLE"
+          )
+
+          if [ -n "$NOTES" ]; then
+            ARGS+=(--notes "$NOTES")
+          else
+            ARGS+=(--generate-notes)
+          fi
+
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            ARGS+=(--prerelease)
+          fi
+
+          if [ "$IS_DRAFT" = "true" ]; then
+            ARGS+=(--draft)
+          fi
+
+          if [ "$IS_PRERELEASE" != "true" ] && [ "$IS_DRAFT" != "true" ]; then
+            ARGS+=(--latest)
+          fi
+
+          gh release create "${ARGS[@]}" \
+            app/build/outputs/apk/release/app-release.apk \
+            app/src/main/assets/default_config.json
